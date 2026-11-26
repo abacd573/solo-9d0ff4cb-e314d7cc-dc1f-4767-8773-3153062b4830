@@ -188,6 +188,49 @@ code { background: var(--gray-soft); padding: .1rem .35rem; border-radius: 6px; 
 .pending-note { margin-top: 8px; font-size: .84rem; color: #92400e; background: var(--amber-soft); border-radius: 9px; padding: 7px 9px; line-height: 1.45; }
 
 .logs-grid { display: contents; }
+.ports-card { grid-column: 1 / -1; }
+
+.port-list { display: flex; flex-direction: column; gap: 8px; }
+.port-head, .port-row {
+  display: grid;
+  grid-template-columns: 190px minmax(220px, 1.4fr) 150px 130px auto;
+  gap: 10px;
+  align-items: center;
+}
+.port-head {
+  padding: 2px 12px 4px;
+  font-size: .78rem;
+  font-weight: 800;
+  color: var(--muted);
+}
+.port-row {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fbfdff;
+}
+.port-row.port-unplugged { border-left: 5px solid var(--red); background: #fff7f7; }
+.port-row.tx-paused { background: #fffbeb; }
+.port-owner { display: flex; align-items: baseline; gap: 7px; font-weight: 800; }
+.port-switch { color: #1e3a8a; }
+.port-name { background: #e0edff; color: #1e40af; border-radius: 7px; padding: 1px 7px; font-size: .86rem; }
+.port-link { color: var(--muted); font-size: .8rem; font-weight: 700; }
+.port-neighbor { font-size: .92rem; }
+.port-rx, .port-ttl { font-size: .84rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.port-ttl { font-weight: 800; color: var(--green); }
+.port-ttl.expiring { color: var(--amber); }
+.port-ttl.expired { color: var(--red); }
+.tx-toggle { white-space: nowrap; padding: 7px 10px; font-size: .84rem; }
+.btn-warn { color: #92400e; border-color: #fcd34d; background: #fffbeb; }
+.btn-warn:hover { background: var(--amber-soft); border-color: var(--amber); }
+.lldp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .84rem; }
+.lldp-actions .btn { padding: 7px 10px; font-size: .82rem; }
+
+@media (max-width: 1050px) {
+  .port-row { grid-template-columns: 1fr auto; }
+  .port-neighbor, .port-rx, .port-ttl { grid-column: 1 / 2; }
+}
+
 .table-wrap { overflow: auto; max-height: 330px; border: 1px solid var(--border); border-radius: 12px; }
 table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }

@@ -48,6 +48,22 @@ def _delay_ms(data: dict[str, Any], field: str) -> Optional[float]:
     return float(sec_value) * 1000.0
 
 
+def _tx_flag(data: dict[str, Any]) -> bool:
+    """Parse the desired LLDP transmit flag, defaulting to nothing."""
+
+    raw = _first(data, "enabled", "tx_enabled", "sending")
+    if raw is None:
+        raise ValueError("请提供 enabled / tx_enabled（true 表示发送，false 表示暂停）")
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"1", "true", "yes", "on", "send", "sending", "resume", "发送", "恢复"}:
+        return True
+    if text in {"0", "false", "no", "off", "pause", "paused", "stop", "暂停", "停发"}:
+        return False
+    raise ValueError(f"无法识别的发送状态：{raw!r}")
+
+
 def create_app(engine: Optional[NetworkEngine] = None, start_scheduler: bool = True) -> Flask:
     app = Flask(__name__)
     app.config["JSON_AS_ASCII"] = False
@@ -145,6 +161,28 @@ def create_app(engine: Optional[NetworkEngine] = None, start_scheduler: bool = T
             return jsonify(engine.set_backup(str(link_id)))
         except KeyError as exc:
             return jsonify({"error": str(exc)}), 404
+
+    @app.route("/api/ports/<port_id>/tx", methods=["POST", "PATCH", "PUT"])
+    def set_port_tx(port_id: str):
+        engine: NetworkEngine = app.config["ENGINE"]
+        data = _payload()
+        try:
+            enabled = _tx_flag(data)
+            return jsonify(engine.set_port_tx(port_id, enabled))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except KeyError as exc:
+            return jsonify({"error": str(exc)}), 404
+
+    @app.route("/api/ports/tx", methods=["POST", "PATCH", "PUT"])
+    def set_all_port_tx():
+        engine: NetworkEngine = app.config["ENGINE"]
+        data = _payload()
+        try:
+            enabled = _tx_flag(data)
+            return jsonify(engine.set_port_tx_all(enabled))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.route("/api/broadcast", methods=["GET", "POST"])
     @app.route("/api/probe", methods=["GET", "POST"])

@@ -12,6 +12,7 @@
         <h1>四台交换机环网拔插与广播可达演练</h1>
         <p class="subtitle">
           可指定一条备用链路，并为各链路设置开通和阻塞延时。拔线立即停止转发，插回先保持阻塞；已下发命令不取消、不改期。全过程防止转发环路，无需切换的健康链路照常转发。
+          下方 LLDP 面板逐端口核对每根网线的对端：已接线端口每到整秒通告一次，满 3 秒未收到即过期。
         </p>
       </div>
       <div class="top-actions">
@@ -106,6 +107,54 @@
           </div>
         </section>
       </aside>
+
+      <section class="card ports-card">
+        <div class="card-head">
+          <h2>LLDP 邻居核对（逐端口）</h2>
+          <div class="lldp-actions">
+            <span id="lldp-meta" class="muted" data-testid="lldp-meta"></span>
+            <button id="lldp-resume-all" class="btn" type="button" data-testid="lldp-resume-all">全部恢复发送</button>
+            <button id="lldp-pause-all" class="btn btn-warn" type="button" data-testid="lldp-pause-all">全部暂停发送</button>
+          </div>
+        </div>
+        <p class="muted small">
+          从演练第 1 秒起，已接线端口每到整秒向直连对端通告自己的交换机与端口号；端口处于阻塞状态时也照常收发。
+          每个端口可单独暂停/恢复发送，暂停只影响发送，接收不受影响。满 3 秒没有收到新通告即过期并清空邻居；拔线会立即清空两端记录。
+        </p>
+        <div class="port-head" aria-hidden="true">
+          <span>所属交换机 / 端口</span><span>已发现邻居</span><span>最后收到通告</span><span>有效期</span><span>发送</span>
+        </div>
+        <div id="port-list" class="port-list" data-testid="port-list">
+          {% for port in initial_state.ports %}
+          <div class="port-row" data-port-id="{{ port.id }}" data-tx="{{ 'on' if port.tx_enabled else 'off' }}"
+               data-testid="port-row-{{ port.id }}">
+            <div class="port-owner">
+              <span class="port-switch">{{ port.switch_name }}</span>
+              <span class="port-name">{{ port.name }}</span>
+              <span class="port-link">{{ port.link_id | upper }}</span>
+            </div>
+            <div class="port-neighbor" data-role="neighbor">
+              {% if port.neighbor %}
+              <b>{{ port.neighbor.switch_name }} · {{ port.neighbor.port_name }}</b>
+              <span class="muted">（{{ port.neighbor.switch_id | upper }} {{ port.neighbor.port_id }}）</span>
+              {% else %}
+              <span class="muted">未发现邻居</span>
+              {% endif %}
+            </div>
+            <div class="port-rx" data-role="rx">
+              {% if port.neighbor %}最后收报 {{ '%.2f' % (port.neighbor.last_rx_clock_ms / 1000) }} s{% else %}—{% endif %}
+            </div>
+            <div class="port-ttl" data-role="ttl">
+              {% if port.neighbor %}剩余 {{ '%.1f' % (port.neighbor.remaining_ms / 1000) }} s{% else %}—{% endif %}
+            </div>
+            <button class="btn tx-toggle {{ 'btn-danger' if port.tx_enabled else 'btn-success' }}"
+                    type="button" data-role="tx-toggle" data-testid="tx-toggle-{{ port.id }}">
+              {{ '暂停发送' if port.tx_enabled else '恢复发送' }}
+            </button>
+          </div>
+          {% endfor %}
+        </div>
+      </section>
 
       <section class="card log-card">
         <div class="card-head"><h2>已下发命令</h2><span class="muted">原定时刻不会因再次拔插而重算</span></div>

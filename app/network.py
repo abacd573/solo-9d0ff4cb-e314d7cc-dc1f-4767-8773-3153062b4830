@@ -49,6 +49,23 @@ class NetworkEngine:
         ("l41", "s4", "s1"),
     ]
 
+    # Each physical cable ends in one port on each switch.  Ports are numbered
+    # independently per switch, so every switch exposes P1 and P2.
+    # (port_id, switch_id, port_no, link_id, peer_port_id)
+    DEFAULT_PORTS: list[tuple[str, str, int, str, str]] = [
+        ("s1-p1", "s1", 1, "l12", "s2-p1"),
+        ("s2-p1", "s2", 1, "l12", "s1-p1"),
+        ("s2-p2", "s2", 2, "l23", "s3-p1"),
+        ("s3-p1", "s3", 1, "l23", "s2-p2"),
+        ("s3-p2", "s3", 2, "l34", "s4-p1"),
+        ("s4-p1", "s4", 1, "l34", "s3-p2"),
+        ("s4-p2", "s4", 2, "l41", "s1-p2"),
+        ("s1-p2", "s1", 2, "l41", "s4-p2"),
+    ]
+
+    LLDP_INTERVAL_MS = 1000
+    LLDP_TTL_MS = 3000
+
     def __init__(self, now_func: Callable[[], int] = wall_clock_ms) -> None:
         self._lock = threading.RLock()
         self._now_func = now_func
@@ -82,6 +99,31 @@ class NetworkEngine:
                         "last_changed_clock_ms": 0,
                     }
                 )
+            self.ports: list[dict[str, Any]] = []
+            for port_id, switch_id, port_no, link_id, peer_port_id in self.DEFAULT_PORTS:
+                self.ports.append(
+                    {
+                        "id": port_id,
+                        "switch_id": switch_id,
+                        "switch_name": self._switch_name_locked(switch_id),
+                        "port_no": port_no,
+                        "name": f"P{port_no}",
+                        "link_id": link_id,
+                        "peer_port_id": peer_port_id,
+                        "plugged": True,
+                        "tx_enabled": True,
+                        "neighbor": None,
+                        "last_rx_clock_ms": None,
+                    }
+                )
+            self._port_history: dict[str, list[dict[str, Any]]] = {}
+            for port in self.ports:
+                self._port_history[port["id"]] = [
+                    {"clock_ms": 0, "plugged": True, "tx_enabled": True}
+                ]
+            # Number of whole-second LLDP ticks already settled.  Tick ``n``
+            # happens at drill time ``n * 1000`` ms; the first is 1 s.
+            self._lldp_last_tick = 0
             self.commands: list[dict[str, Any]] = []
             self.events: list[dict[str, Any]] = []
             self.last_probe: Optional[dict[str, Any]] = None
@@ -128,6 +170,193 @@ class NetworkEngine:
             if link["id"] == link_id:
                 return link
         raise KeyError(f"未知链路：{link_id}")
+
+    def _port_locked(self, port_id: str) -> dict[str, Any]:
+        for port in self.ports:
+            if port["id"] == port_id:
+                return port
+        raise KeyError(f"未知端口：{port_id}")
+
+    def _ports_of_link_locked(self, link_id: str) -> list[dict[str, Any]]:
+        return [port for port in self.ports if port["link_id"] == link_id]
+
+    def _record_port_state_locked(self, port: dict[str, Any], clock_ms: int) -> None:
+        """Append a state transition for late LLDP tick reconstruction.
+
+        Ticks use the wiring and transmit state *at the whole second itself*.
+        Keeping that timeline means a scheduler which wakes up late can still
+        settle every missed second with the state that existed back then.
+        """
+
+        history = self._port_history.setdefault(port["id"], [])
+        entry = {
+            "clock_ms": int(clock_ms),
+            "plugged": bool(port["plugged"]),
+            "tx_enabled": bool(port["tx_enabled"]),
+        }
+        if history:
+            last = history[-1]
+            if (
+                last["clock_ms"] == entry["clock_ms"]
+                and last["plugged"] == entry["plugged"]
+                and last["tx_enabled"] == entry["tx_enabled"]
+            ):
+                return
+        history.append(entry)
+
+    def _port_state_at_locked(self, port: dict[str, Any], tick_ms: int) -> tuple[bool, bool]:
+        """Return ``(plugged, tx_enabled)`` strictly before ``tick_ms``.
+
+        Actions recorded at exactly the tick instant are settled after that
+        second's advertisements, so their effect starts with the next tick.
+        """
+
+        history = self._port_history.get(port["id"], [])
+        plugged, tx_enabled = True, True
+        for entry in history:
+            if entry["clock_ms"] >= tick_ms:
+                break
+            plugged = entry["plugged"]
+            tx_enabled = entry["tx_enabled"]
+        return plugged, tx_enabled
+
+    # ------------------------------------------------------------------ LLDP
+
+    def _settle_lldp_locked(self) -> None:
+        """Settle every whole-second LLDP tick that is now due."""
+
+        now_clock = self._clock_ms_locked()
+        interval = self.LLDP_INTERVAL_MS
+        target_tick = now_clock // interval
+        if target_tick <= self._lldp_last_tick:
+            return
+
+        # If the scheduler slept through more than a full TTL, every neighbour
+        # recorded before the visible window has already expired.  Skip those
+        # unreachable ticks instead of looping over them one by one.
+        ttl_ticks = self.LLDP_TTL_MS // interval
+        if target_tick - self._lldp_last_tick > ttl_ticks + 1:
+            for port in self.ports:
+                port["neighbor"] = None
+                port["last_rx_clock_ms"] = None
+            self._lldp_last_tick = target_tick - (ttl_ticks + 1)
+
+        while self._lldp_last_tick < target_tick:
+            tick_ms = (self._lldp_last_tick + 1) * interval
+            self._lldp_tick_locked(tick_ms)
+            self._lldp_last_tick += 1
+        self._prune_port_history_locked()
+
+    def _prune_port_history_locked(self) -> None:
+        """Drop transitions that no future tick can need any more."""
+
+        horizon = self._lldp_last_tick * self.LLDP_INTERVAL_MS
+        for port_id, history in self._port_history.items():
+            if len(history) <= 1:
+                continue
+            keep_from = 0
+            for index, entry in enumerate(history):
+                if entry["clock_ms"] < horizon:
+                    keep_from = index
+                else:
+                    break
+            if keep_from > 0:
+                self._port_history[port_id] = history[keep_from:]
+
+    def _lldp_tick_locked(self, tick_ms: int) -> None:
+        """One LLDP advertisement round at drill time ``tick_ms``.
+
+        Every wired port transmits to its direct peer when its own transmit
+        switch is enabled at that instant.  Link forwarding state is
+        irrelevant: blocked ports still advertise and receive.  Advertisements
+        are settled before this instant's wiring/transmit changes take effect,
+        which is what makes a plug or a TX toggle exactly on the second keep
+        that second's advertisement.
+        """
+
+        for port in self.ports:
+            plugged, tx_enabled = self._port_state_at_locked(port, tick_ms)
+            if not plugged or not tx_enabled:
+                continue
+            try:
+                peer = self._port_locked(port["peer_port_id"])
+            except KeyError:  # pragma: no cover - topology is static
+                continue
+            peer_plugged, _peer_tx = self._port_state_at_locked(peer, tick_ms)
+            if not peer_plugged:
+                continue
+            peer["neighbor"] = {
+                "switch_id": port["switch_id"],
+                "switch_name": port["switch_name"],
+                "port_id": port["id"],
+                "port_no": port["port_no"],
+                "port_name": port["name"],
+                "link_id": port["link_id"],
+            }
+            peer["last_rx_clock_ms"] = tick_ms
+
+        # Advertisement delivery above renewed the TTL first; anything whose
+        # newest advertisement is a full TTL old expires at this tick.
+        for port in self.ports:
+            last_rx = port.get("last_rx_clock_ms")
+            if port.get("neighbor") and last_rx is not None and int(last_rx) + self.LLDP_TTL_MS <= tick_ms:
+                port["neighbor"] = None
+                port["last_rx_clock_ms"] = None
+
+    def port_neighbor_locked(self, port: dict[str, Any], now_clock: int) -> Optional[dict[str, Any]]:
+        neighbor = port.get("neighbor")
+        if not neighbor:
+            return None
+        last_rx = port.get("last_rx_clock_ms")
+        if last_rx is None:  # pragma: no cover - defensive
+            return None
+        expires_at = int(last_rx) + self.LLDP_TTL_MS
+        remaining = max(0, expires_at - now_clock)
+        return {
+            **neighbor,
+            "last_rx_clock_ms": int(last_rx),
+            "expires_at_clock_ms": expires_at,
+            "remaining_ms": remaining,
+            # Between two ticks the TTL can reach zero before the next whole
+            # second physically clears the entry; the page renders it as
+            # expired meanwhile.
+            "expired": remaining <= 0,
+        }
+
+    def set_port_tx(self, port_id: str, enabled: bool) -> dict[str, Any]:
+        """Pause or resume LLDP transmission on one single port."""
+
+        with self._lock:
+            self.process_due_commands()
+            port = self._port_locked(port_id)
+            now_clock = self._clock_ms_locked()
+            if bool(port["tx_enabled"]) == bool(enabled):
+                self._log_locked(
+                    "lldp-tx",
+                    f"{port['switch_name']} {port['name']} 的 LLDP 发送本来"
+                    f"{'已开启' if enabled else '已暂停'}。",
+                )
+            else:
+                port["tx_enabled"] = bool(enabled)
+                self._record_port_state_locked(port, now_clock)
+                self._log_locked(
+                    "lldp-tx",
+                    f"{port['switch_name']} {port['name']} 的 LLDP 发送已"
+                    f"{'恢复' if enabled else '暂停'}；接收不受影响。",
+                )
+            return self.snapshot_locked()
+
+    def set_port_tx_all(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self.process_due_commands()
+            now_clock = self._clock_ms_locked()
+            for port in self.ports:
+                port["tx_enabled"] = bool(enabled)
+                self._record_port_state_locked(port, now_clock)
+            self._log_locked(
+                "lldp-tx", f"全部端口的 LLDP 发送已{'恢复' if enabled else '暂停'}。"
+            )
+            return self.snapshot_locked()
 
     def _switch_name_locked(self, switch_id: str) -> str:
         for switch in self.SWITCHES:
@@ -285,6 +514,7 @@ class NetworkEngine:
 
         executed: list[dict[str, Any]] = []
         with self._lock:
+            self._settle_lldp_locked()
             while True:
                 now_clock = self._clock_ms_locked()
                 due = [
@@ -412,6 +642,7 @@ class NetworkEngine:
             self.process_due_commands()
             link = self._link_locked(link_id)
             now_clock = self._clock_ms_locked()
+            link_ports = self._ports_of_link_locked(link_id)
 
             if plugged and link["plugged"]:
                 self._log_locked("noop", f"{link['name']} 本来就已插好。")
@@ -421,23 +652,44 @@ class NetworkEngine:
                 link["plugged"] = False
                 link["state"] = "down"
                 link["last_changed_clock_ms"] = now_clock
+                for port in link_ports:
+                    port["plugged"] = False
+                    # Unplugging wipes both ends of the neighbour table at once;
+                    # nothing is shown again until a fresh advertisement arrives.
+                    port["neighbor"] = None
+                    port["last_rx_clock_ms"] = None
+                    self._record_port_state_locked(port, now_clock)
                 pending = [
                     c for c in self.commands if c["status"] == "pending" and c["link_id"] == link_id
                 ]
                 note = f" 该链路上 {len(pending)} 条已下发命令不会取消，仍按原定时限尝试。" if pending else ""
-                self._log_locked("unplug", f"{link['name']} 拔线：立即停止转发，状态变为 Down。{note}")
+                self._log_locked(
+                    "unplug",
+                    f"{link['name']} 拔线：立即停止转发，两端端口的 LLDP 邻居立即清空。{note}",
+                )
             else:
                 link["plugged"] = True
                 link["state"] = "blocked"
                 link["last_changed_clock_ms"] = now_clock
+                for port in link_ports:
+                    port["plugged"] = True
+                    # Nothing is shown again until a fresh advertisement.
+                    port["neighbor"] = None
+                    port["last_rx_clock_ms"] = None
+                    self._record_port_state_locked(port, now_clock)
                 pending = [
                     c for c in self.commands if c["status"] == "pending" and c["link_id"] == link_id
                 ]
                 note = f" 已有 {len(pending)} 条命令保持原定时限，不重新计时。" if pending else ""
-                self._log_locked("plug", f"{link['name']} 插回：物理已连接，但先保持阻塞。{note}")
+                self._log_locked(
+                    "plug",
+                    f"{link['name']} 插回：物理已连接，但先保持阻塞；"
+                    f"两端端口等下一个整秒的新 LLDP 通告再显示邻居。{note}",
+                )
 
             self._reconcile_locked()
             self._process_due_without_lock_needed()
+            self._settle_lldp_locked()
             return self.snapshot_locked()
 
     def _process_due_without_lock_needed(self) -> None:
@@ -590,12 +842,36 @@ class NetworkEngine:
     # ------------------------------------------------------------- snapshot
 
     def snapshot_locked(self) -> dict[str, Any]:
+        now_clock = self._clock_ms_locked()
         topology = self.topology_locked()
         pending_count = sum(1 for command in self.commands if command["status"] == "pending")
+        ports: list[dict[str, Any]] = []
+        for port in self.ports:
+            ports.append(
+                {
+                    "id": port["id"],
+                    "switch_id": port["switch_id"],
+                    "switch_name": port["switch_name"],
+                    "port_no": port["port_no"],
+                    "name": port["name"],
+                    "link_id": port["link_id"],
+                    "peer_port_id": port["peer_port_id"],
+                    "plugged": port["plugged"],
+                    "tx_enabled": port["tx_enabled"],
+                    "neighbor": self.port_neighbor_locked(port, now_clock),
+                }
+            )
         return {
-            "clock_ms": self._clock_ms_locked(),
+            "clock_ms": now_clock,
             "switches": [dict(switch) for switch in self.SWITCHES],
             "links": [dict(link) for link in self.links],
+            "ports": ports,
+            "lldp": {
+                "interval_ms": self.LLDP_INTERVAL_MS,
+                "ttl_ms": self.LLDP_TTL_MS,
+                "last_settled_tick": self._lldp_last_tick,
+                "next_tick_clock_ms": (self._lldp_last_tick + 1) * self.LLDP_INTERVAL_MS,
+            },
             "commands": [dict(command) for command in self.commands],
             "events": [dict(event) for event in self.events],
             "last_probe": dict(self.last_probe) if self.last_probe else None,
@@ -606,4 +882,5 @@ class NetworkEngine:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             self.process_due_commands()
+            self._settle_lldp_locked()
             return self.snapshot_locked()

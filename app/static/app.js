@@ -14,6 +14,7 @@
     clock_ms: 0,
     switches: [],
     links: [],
+    ports: [],
     commands: [],
     events: [],
     topology: { forwarding_link_ids: [], loop_free: true, components: [] },
@@ -35,6 +36,10 @@
   const forwardingSummary = document.getElementById("forwarding-summary");
   const clockEl = document.querySelector(".clock");
   const toast = document.getElementById("toast");
+  const portList = document.getElementById("port-list");
+  const lldpMeta = document.getElementById("lldp-meta");
+  const pauseAllButton = document.getElementById("lldp-pause-all");
+  const resumeAllButton = document.getElementById("lldp-resume-all");
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -362,10 +367,91 @@
       </p>`;
   }
 
+  function portRowHtml(port) {
+    return `
+      <div class="port-row" data-port-id="${port.id}" data-tx="${port.tx_enabled ? "on" : "off"}"
+           data-testid="port-row-${port.id}">
+        <div class="port-owner">
+          <span class="port-switch">${escapeHtml(port.switch_name)}</span>
+          <span class="port-name">${escapeHtml(port.name)}</span>
+          <span class="port-link">${escapeHtml(port.link_id.toUpperCase())}</span>
+        </div>
+        <div class="port-neighbor" data-role="neighbor"></div>
+        <div class="port-rx" data-role="rx"></div>
+        <div class="port-ttl" data-role="ttl"></div>
+        <button type="button" class="btn tx-toggle" data-role="tx-toggle"
+                data-testid="tx-toggle-${port.id}"></button>
+      </div>`;
+  }
+
+  function renderPorts() {
+    if (!portList) return;
+    const ports = state.ports || [];
+    if (!portList.dataset.rendered) {
+      portList.innerHTML = ports.map(portRowHtml).join("");
+      portList.dataset.rendered = "1";
+    }
+
+    const now = engineNowMs();
+    const ttl = state.lldp?.ttl_ms ?? 3000;
+    ports.forEach((port) => {
+      const row = portList.querySelector(`[data-port-id="${port.id}"]`);
+      if (!row) return;
+      row.dataset.tx = port.tx_enabled ? "on" : "off";
+      row.classList.toggle("tx-paused", !port.tx_enabled);
+      row.classList.toggle("port-unplugged", !port.plugged);
+
+      const neighborEl = row.querySelector('[data-role="neighbor"]');
+      const rxEl = row.querySelector('[data-role="rx"]');
+      const ttlEl = row.querySelector('[data-role="ttl"]');
+
+      const neighbor = port.neighbor;
+      const remaining = neighbor ? neighbor.last_rx_clock_ms + ttl - now : 0;
+      const expired = !!neighbor && remaining <= 0;
+
+      if (!neighbor) {
+        neighborEl.innerHTML = port.plugged
+          ? '<span class="muted">未发现邻居</span>'
+          : '<span class="muted">端口未接线</span>';
+        rxEl.textContent = "—";
+        ttlEl.textContent = "—";
+        ttlEl.className = "port-ttl";
+      } else if (expired) {
+        neighborEl.innerHTML = `<span class="muted">邻居已过期（等待新通告）</span>`;
+        rxEl.textContent = `最后收报 ${formatClock(neighbor.last_rx_clock_ms)}`;
+        ttlEl.textContent = "已过期";
+        ttlEl.className = "port-ttl expired";
+      } else {
+        neighborEl.innerHTML = `<b>${escapeHtml(neighbor.switch_name)} · ${escapeHtml(
+          neighbor.port_name
+        )}</b> <span class="muted">(${escapeHtml(neighbor.switch_id.toUpperCase())} ${escapeHtml(
+          neighbor.port_id
+        )})</span>`;
+        rxEl.textContent = `最后收报 ${formatClock(neighbor.last_rx_clock_ms)}`;
+        ttlEl.textContent = `剩余 ${Math.max(0, remaining / 1000).toFixed(1)} s`;
+        ttlEl.className = `port-ttl${remaining < 1200 ? " expiring" : ""}`;
+      }
+
+      const button = row.querySelector('[data-role="tx-toggle"]');
+      const label = port.tx_enabled ? "暂停发送" : "恢复发送";
+      if (button.textContent !== label) button.textContent = label;
+      button.className = `btn tx-toggle ${port.tx_enabled ? "btn-danger" : "btn-success"}`;
+    });
+
+    if (lldpMeta) {
+      const settled = state.lldp?.last_settled_tick ?? 0;
+      const nextTick = state.lldp?.next_tick_clock_ms ?? 1000;
+      lldpMeta.textContent = `已结算整秒通告 ${settled} 次；下一整秒 ${formatClock(nextTick)}（TTL ${
+        ttl / 1000
+      } s）`;
+    }
+  }
+
   function renderAll() {
     renderBadgeAndClock();
     renderTopology();
     renderLinks();
+    renderPorts();
     renderCommands();
     renderEvents();
     renderProbe();
@@ -466,6 +552,55 @@
       showError(error.message);
     } finally {
       resetButton.disabled = false;
+    }
+  });
+
+  async function setPortTx(portId, enabled) {
+    const next = await api(`/api/ports/${portId}/tx`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+    setState(next);
+  }
+
+  portList?.addEventListener("click", async (event) => {
+    const button = event.target.closest('[data-role="tx-toggle"]');
+    if (!button) return;
+    const row = button.closest(".port-row");
+    const port = (state.ports || []).find((item) => item.id === row.dataset.portId);
+    if (!port) return;
+    button.disabled = true;
+    try {
+      await setPortTx(port.id, !port.tx_enabled);
+    } catch (error) {
+      showError(error.message);
+      refresh();
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  pauseAllButton?.addEventListener("click", async () => {
+    pauseAllButton.disabled = true;
+    try {
+      const next = await api("/api/ports/tx", { method: "POST", body: JSON.stringify({ enabled: false }) });
+      setState(next);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      pauseAllButton.disabled = false;
+    }
+  });
+
+  resumeAllButton?.addEventListener("click", async () => {
+    resumeAllButton.disabled = true;
+    try {
+      const next = await api("/api/ports/tx", { method: "POST", body: JSON.stringify({ enabled: true }) });
+      setState(next);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      resumeAllButton.disabled = false;
     }
   });
 
